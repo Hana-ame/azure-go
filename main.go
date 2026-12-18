@@ -246,11 +246,9 @@ func main() {
 	}
 
 	azureDriver = NewAzureDriver(agent, hashStore, pathStore)
-	s3 := NewS3Controller(azureDriver)
-	if localDriver != nil {
-		s3.SetLocalDriver(localDriver)
-	}
 
+	// Dedicated p.sda1.dev image-only path->file server (configured via SDA1_S3_ADDR; disabled when empty).
+	// Callers use flat /*key paths with no bucket segment; SDA1_S3_BUCKET is only an internal prefix in shared paths.db.
 	sda1HashesDB := os.Getenv("SDA1_S3_HASHES_DB")
 	if sda1HashesDB == "" {
 		sda1HashesDB = "sda1_hashes.db"
@@ -263,7 +261,6 @@ func main() {
 			log.Printf("WARN: sda1 hash store init failed, dedup disabled: %v", err)
 		}
 		sda1S3Driver := NewSda1DBDriver(pSda1DevDriver, pathStore, sda1HashStore)
-		s3.SetSda1Driver(sda1S3Driver)
 
 		sda1Addr := os.Getenv("SDA1_S3_ADDR")
 		sda1Bucket := os.Getenv("SDA1_S3_BUCKET")
@@ -272,20 +269,15 @@ func main() {
 		}
 		if sda1Addr != "" {
 			go func() {
-				log.Printf("[Sda1BucketServer] listening on %s (bucket=%s, paths=paths.db, hashes=%s)", sda1Addr, sda1Bucket, sda1HashesDB)
+				log.Printf("[Sda1BucketServer] listening on %s (prefix=%s, paths=paths.db, hashes=%s)", sda1Addr, sda1Bucket, sda1HashesDB)
 				if err := ListenBucket(sda1Addr, sda1Bucket, sda1S3Driver, os.Getenv("SDA1_S3_AUTH_TOKEN")); err != nil {
 					log.Printf("[Sda1BucketServer] failed: %v", err)
 				}
 			}()
 		} else {
-			log.Printf("[Sda1BucketServer] SDA1_S3_ADDR not set, standalone listener disabled (use /:bucket/*key?dest=p.sda1.dev)")
+			log.Printf("[Sda1BucketServer] SDA1_S3_ADDR not set, standalone listener disabled")
 		}
 	}
-
-	r.PUT("/:bucket/*key", s3.PutObject)
-	r.GET("/:bucket/*key", s3.GetObject)
-	r.DELETE("/:bucket/*key", s3.DeleteObject)
-	r.HEAD("/:bucket/*key", s3.HeadObject)
 
 	// Dedicated Azure bucket server (configured via AZURE_S3_ADDR; disabled when empty)
 	if azureS3Addr := os.Getenv("AZURE_S3_ADDR"); azureS3Addr != "" {

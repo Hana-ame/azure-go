@@ -12,40 +12,29 @@
 
 ## 一、连接方式
 
-### 方式 A：多 Bucket API（默认）
+主服务（`:8080`）**已移除** `/:bucket/*key` 通配路由，避免任意 bucket 写入与已有代理路由撞名。对象读写统一通过由 `.env` / 环境变量配置的独立监听地址提供，调用方直接用扁平路径 `/*key`，无需关心 bucket（内部前缀仅用于隔离共享 `paths.db`）。
 
-主服务（`:8080`）提供多 bucket 路由：
+### 方式 A：Azure 独立地址（`AZURE_S3_ADDR`）
 
-```
-PUT /{bucket}/{key}         上传文件
-GET /{bucket}/{key}         下载文件
-HEAD /{bucket}/{key}        获取元数据（Content-Length、Content-Type）
-DELETE /{bucket}/{key}      删除文件
-```
-
-### 方式 B：单 Bucket 服务器（独立端口）
-
-通过环境变量 `AZURE_S3_ADDR`（留空则不启动，例：`127.26.7.10:8080`）运行固定 bucket 为 `AZURE_S3_BUCKET`（默认 `mybucket`）的服务器，路径即为 key：
+通过环境变量 `AZURE_S3_ADDR`（留空则不启动，例：`127.26.7.10:8080`）提供扁平路径接口，内部前缀为 `AZURE_S3_BUCKET`（默认 `mybucket`）：
 
 ```
-PUT /path/to/file           上传到 mybucket/path/to/file
+PUT /path/to/file           上传（内部键 <prefix>/path/to/file）
 GET /path/to/file           获取
 HEAD /path/to/file          元数据
 DELETE /path/to/file        删除
 ```
 
-适合将整个端口绑定到一个域名/Nginx 的场景。
+### 方式 B：p.sda1.dev 图片专用独立地址（`SDA1_S3_ADDR`，只收图片）
 
-### 方式 C：p.sda1.dev 图片专用单 Bucket 服务器（只收图片）
-
-通过环境变量 `SDA1_S3_ADDR`（留空则不启动，例：`127.26.7.11:8080`）运行固定 bucket 为 `SDA1_S3_BUCKET`（默认 `sda1`）的只收图片 S3 服务：
+通过环境变量 `SDA1_S3_ADDR`（留空则不启动，例：`127.26.7.11:8080`）提供只收图片的扁平路径接口，内部前缀为 `SDA1_S3_BUCKET`（默认 `sda1`）：
 - 仅放行魔数为 `png / jpg / webp / gif / bmp` 且 `≤ 5 MB` 的图片（非图片返回 `415 InvalidImageFormat`，超限返回 `413 EntityTooLarge`）。
-- 与 Azure S3 **共享同一个 `paths.db`** 保存路径映射（`bucket/key -> 上游路径`）；去重索引单独使用 `SDA1_S3_HASHES_DB`（默认 `sda1_hashes.db`，因与 Azure `hashes.db` 存的值语义不同）。
+- 与 Azure S3 **共享同一个 `paths.db`** 保存路径映射（内部键为 `<prefix>/<path>`）；去重索引单独使用 `SDA1_S3_HASHES_DB`（默认 `sda1_hashes.db`，因与 Azure `hashes.db` 存的值语义不同）。
 - `DELETE` 为逻辑删除（删 `paths.db` 映射，随后 `GET`/`HEAD` 返回 `404 NoSuchKey`）；`p.sda1.dev` 上游不支持物理删除。
-- 默认无需 token（`SDA1_S3_AUTH_TOKEN` 留空即关闭鉴权，不与 Azure 的 `S3_AUTH_TOKEN` 耦合）；如需开启 Bearer 鉴权，设置 `SDA1_S3_AUTH_TOKEN`。主服务 `/:bucket/*key` 也可通过 `?dest=p.sda1.dev` 切换到该后端。
+- 默认无需 token（`SDA1_S3_AUTH_TOKEN` 留空即关闭鉴权，不与 Azure 的 `S3_AUTH_TOKEN` 耦合）；如需开启 Bearer 鉴权，设置 `SDA1_S3_AUTH_TOKEN`。
 
 ```bash
-# 默认无 token 直传
+# 默认无 token 直传（无需 bucket 段）
 curl -X PUT http://127.26.7.11:8080/avatars/cat.png \
   -H "Content-Type: image/png" \
   --data-binary @cat.png

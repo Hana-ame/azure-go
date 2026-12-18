@@ -30,12 +30,12 @@ AZURE_DISABLE=true LISTEN_ADDR=0.0.0.0:8080 LOCAL_STORAGE_PATH=./data SALT=mysec
 | `LOCAL_STORAGE_PATH` | 本地存储根目录 | `.` |
 | `LOCAL_PUBLIC_URL` | 本地文件公开 URL 前缀 | 自动从请求 Host 推断 |
 | `LISTEN_ADDR` | 监听地址 | `:8080` |
-| `SDA1_S3_ADDR` | `p.sda1.dev` 图片专用 S3 单 bucket 监听地址（留空不启动独立端口） | 空（禁用） |
-| `SDA1_S3_BUCKET` | `p.sda1.dev` 图片专用 S3 固定 bucket 名 | `sda1` |
+| `SDA1_S3_ADDR` | `p.sda1.dev` 图片专用独立监听地址（扁平 `/*path`，留空不启动） | 空（禁用） |
+| `SDA1_S3_BUCKET` | 共享 `paths.db` 中使用的内部键前缀（URL 无需带 bucket） | `sda1` |
 | `SDA1_S3_HASHES_DB` | 上传前 MD5 去重索引 SQLite 文件（路径映射复用 `paths.db`） | `sda1_hashes.db` |
 | `SDA1_S3_AUTH_TOKEN` | `SDA1_S3_ADDR` Bearer Token（留空即无需 token） | 空（无鉴权） |
-| `AZURE_S3_ADDR` | Azure 单 bucket 监听地址（留空不启动独立端口） | 空（禁用） |
-| `AZURE_S3_BUCKET` | Azure 单 bucket 固定 bucket 名 | `mybucket` |
+| `AZURE_S3_ADDR` | Azure 独立监听地址（扁平 `/*path`，留空不启动） | 空（禁用） |
+| `AZURE_S3_BUCKET` | 共享 `paths.db` 中使用的 Azure 内部键前缀 | `mybucket` |
 | `S3_AUTH_TOKEN` | `AZURE_S3_ADDR` Bearer Token（留空即无需 token） | 空（无鉴权） |
 | `AZURE_DISABLE` | 禁用 Azure OneDrive (`true`) | — |
 | `SALT` | 删除密钥盐值 | — |
@@ -87,35 +87,31 @@ curl https://r2.moonchan.xyz/1700000000/abc123.jpg
 curl -X GET 'https://upload.moonchan.xyz/local/1700000000/abc123.jpg?delete=<hash>'
 ```
 
-### S3 兼容接口（含 `p.sda1.dev` 图片专用 S3）
+### S3 兼容 / 路径映射接口（独立地址，扁平 `/*path`）
 
-支持 `PUT` / `GET` / `HEAD` / `DELETE`（未实现 SigV4 与 `ListObjects`）。详见 [S3_User_Guide.md](./S3_User_Guide.md)。
+主服务 `:8080` **不再挂载** `/:bucket/*key` 通配路由（避免任意 bucket 写入与 `/api/*`、`/r2/*` 等路由撞名）。所有对象读写均通过 `.env` 配置的独立监听地址提供，调用方直接用扁平路径 `PUT/GET/HEAD/DELETE /*path`，无需关心 bucket（未实现 SigV4 与 `ListObjects`）。详见 [S3_User_Guide.md](./S3_User_Guide.md)。
 
-- **主服务多 bucket**：`/:bucket/*key`（默认 Azure；支持 `?dest=local` 和 `?dest=p.sda1.dev`，无需 token）
-- **`p.sda1.dev` 图片专用单 bucket**：通过 `.env` / 环境变量 `SDA1_S3_ADDR` 指定监听地址（留空不启独立端口，例：`127.26.7.11:8080`），固定 bucket 为 `SDA1_S3_BUCKET`（默认 `sda1`），**默认无需 token**，不与 `S3_AUTH_TOKEN` 耦合；如需开启鉴权请设置 `SDA1_S3_AUTH_TOKEN`。
+- **`p.sda1.dev` 图片专用服务（`SDA1_S3_ADDR`）**：例 `127.26.7.11:8080`（留空不启动），**默认无需 token**，不与 `S3_AUTH_TOKEN` 耦合；如需开启鉴权请设置 `SDA1_S3_AUTH_TOKEN`。
   - **只收图片**：按前 16 字节魔数校验（仅放行 `png / jpg / webp / gif / bmp`，伪造 `Content-Type` 的非图片或 `avif` 返回 `415 InvalidImageFormat`），上限 `5 MB`（超限返回 `413 EntityTooLarge`）。
-  - **DB 路径映射与去重**：与 Azure S3 **共享同一个 `paths.db`**（保存 `bucket/key -> 上游 ID/路径`；请用不同 bucket 名如 `sda1` 与 `mybucket` 区分）。去重索引单独使用 `sda1_hashes.db`（存 `md5 -> p.sda1.dev 路径`，避免与 Azure `hashes.db` 的 `md5 -> 逻辑路径` 语义冲突），上传前命中直接返回 `x-amz-dedup-path`。
+  - **DB 路径映射与去重**：与 Azure **共享同一个 `paths.db`**（内部以 `SDA1_S3_BUCKET` 默认 `sda1` 作为键前缀隔离，URL 中不包含 bucket）。去重索引单独使用 `sda1_hashes.db`（存 `md5 -> p.sda1.dev 路径`，避免与 Azure `hashes.db` 的 `md5 -> 逻辑路径` 语义冲突），上传前命中直接返回 `x-amz-dedup-path`。
   - **逻辑删除**：`DELETE` 删除 `paths.db` 中对应映射（随后 `GET`/`HEAD` 返回 `404 NoSuchKey`）；`p.sda1.dev` 上游不支持物理删除。
+- **Azure 服务（`AZURE_S3_ADDR`）**：例 `127.26.7.10:8080`（留空不启动），内部前缀为 `AZURE_S3_BUCKET`（默认 `mybucket`），可选 `S3_AUTH_TOKEN`。
 
 ```bash
-# 1) 启动（监听地址由环境变量/ .env 指定，默认无需 token）
+# 1) 启动（监听地址由环境变量 / .env 指定，默认无需 token）
 AZURE_DISABLE=true SDA1_S3_ADDR=127.26.7.11:8080 go run .
 
-# 2) 图片专用单 bucket：上传 / 下载 / 元数据 / 逻辑删除
+# 2) 扁平路径：上传 / 下载 / 元数据 / 逻辑删除（无需 bucket 段）
 curl -i -X PUT http://127.26.7.11:8080/avatars/cat.png \
   -H "Content-Type: image/png" --data-binary @cat.png
 curl http://127.26.7.11:8080/avatars/cat.png -o out.png
 curl -I http://127.26.7.11:8080/avatars/cat.png
 curl -i -X DELETE http://127.26.7.11:8080/avatars/cat.png
 
-# 3) 主服务多 bucket（?dest=p.sda1.dev）
-curl -i -X PUT "http://127.0.0.1:8080/images/avatars/cat.png?dest=p.sda1.dev" \
-  -H "Content-Type: image/png" --data-binary @cat.png
-
-# 4) 查看共享的 SQLite 路径映射
+# 3) 查看共享的 SQLite 路径映射（内部键为 <prefix>/<path>）
 sqlite3 paths.db "SELECT path, id FROM paths;"
 
-# 5) 验证非图片拦截（预期 415 InvalidImageFormat）
+# 4) 验证非图片拦截（预期 415 InvalidImageFormat）
 curl -i -X PUT http://127.26.7.11:8080/fake.png \
   -H "Content-Type: image/png" --data-binary "not an image"
 
@@ -152,8 +148,9 @@ python upload.py -a photo.jpg        # 自动上传，无需确认
 客户端 → nginx (443) → Go 服务 (8080)
                         ├── R2
                         ├── 本地文件系统 (?dest=local)
-                        ├── PSDA1 (p.sda1.dev，严格仅限图片)
-                        └── S3 兼容 (/:bucket/*key?dest=local|p.sda1.dev)
-         独立 S3 单 bucket (SDA1_S3_ADDR, bucket=sda1, 默认无 token)
-                        └── 魔数校验 (≤5MB) → paths.db (共享) / sda1_hashes.db → p.sda1.dev
+                        └── PSDA1 (p.sda1.dev，严格仅限图片)
+         独立路径映射服务 (SDA1_S3_ADDR, 扁平 /*path, 默认无 token)
+                        └── 魔数校验 (≤5MB) → paths.db (共享, 前缀 sda1) / sda1_hashes.db → p.sda1.dev
+         独立 Azure 服务 (AZURE_S3_ADDR, 扁平 /*path, 可选 S3_AUTH_TOKEN)
+                        └── paths.db (共享, 前缀 mybucket) / hashes.db → OneDrive
 ```
