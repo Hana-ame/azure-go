@@ -17,9 +17,9 @@ import (
 	"github.com/Hana-ame/azure-go/Tools/orderedmap"
 	"github.com/Hana-ame/azure-go/myfetch"
 	"github.com/Hana-ame/azure-go/psda1proxy"
+	i_imgur_com "github.com/Hana-ame/azure-go/storage/i_imgur_com"
 	localfs "github.com/Hana-ame/azure-go/storage/local"
 	p_inari_site "github.com/Hana-ame/azure-go/storage/p_inari_site"
-	i_imgur_com "github.com/Hana-ame/azure-go/storage/i_imgur_com"
 	p_sda1_dev "github.com/Hana-ame/azure-go/storage/p_sda1_dev"
 	"github.com/Hana-ame/azure-go/storage/r2"
 	"github.com/gin-gonic/gin"
@@ -250,17 +250,58 @@ func main() {
 	if localDriver != nil {
 		s3.SetLocalDriver(localDriver)
 	}
+
+	sda1HashesDB := os.Getenv("SDA1_S3_HASHES_DB")
+	if sda1HashesDB == "" {
+		sda1HashesDB = "sda1_hashes.db"
+	}
+	if pathStore == nil {
+		log.Printf("WARN: shared paths.db unavailable, sda1 S3 disabled")
+	} else {
+		sda1HashStore, err := NewSQLiteHashStore(sda1HashesDB)
+		if err != nil {
+			log.Printf("WARN: sda1 hash store init failed, dedup disabled: %v", err)
+		}
+		sda1S3Driver := NewSda1DBDriver(pSda1DevDriver, pathStore, sda1HashStore)
+		s3.SetSda1Driver(sda1S3Driver)
+
+		sda1Addr := os.Getenv("SDA1_S3_ADDR")
+		sda1Bucket := os.Getenv("SDA1_S3_BUCKET")
+		if sda1Bucket == "" {
+			sda1Bucket = "images"
+		}
+		if sda1Addr != "" {
+			go func() {
+				log.Printf("[Sda1BucketServer] listening on %s (bucket=%s, paths=paths.db, hashes=%s)", sda1Addr, sda1Bucket, sda1HashesDB)
+				if err := ListenBucket(sda1Addr, sda1Bucket, sda1S3Driver, os.Getenv("SDA1_S3_AUTH_TOKEN")); err != nil {
+					log.Printf("[Sda1BucketServer] failed: %v", err)
+				}
+			}()
+		} else {
+			log.Printf("[Sda1BucketServer] SDA1_S3_ADDR not set, standalone listener disabled (use /:bucket/*key?dest=p.sda1.dev)")
+		}
+	}
+
 	r.PUT("/:bucket/*key", s3.PutObject)
 	r.GET("/:bucket/*key", s3.GetObject)
 	r.DELETE("/:bucket/*key", s3.DeleteObject)
 	r.HEAD("/:bucket/*key", s3.HeadObject)
 
-	// Dedicated bucket server on 127.26.7.10:8080
-	go func() {
-		if err := ListenBucket("127.26.7.10:8080", "mybucket", azureDriver, os.Getenv("S3_AUTH_TOKEN")); err != nil {
-			log.Printf("[BucketServer] failed: %v", err)
+	// Dedicated Azure bucket server (configured via AZURE_S3_ADDR; disabled when empty)
+	if azureS3Addr := os.Getenv("AZURE_S3_ADDR"); azureS3Addr != "" {
+		azureBucket := os.Getenv("AZURE_S3_BUCKET")
+		if azureBucket == "" {
+			azureBucket = "mybucket"
 		}
-	}()
+		go func() {
+			log.Printf("[BucketServer] listening on %s (bucket=%s)", azureS3Addr, azureBucket)
+			if err := ListenBucket(azureS3Addr, azureBucket, azureDriver, os.Getenv("S3_AUTH_TOKEN")); err != nil {
+				log.Printf("[BucketServer] failed: %v", err)
+			}
+		}()
+	} else {
+		log.Printf("[BucketServer] AZURE_S3_ADDR not set, standalone listener disabled")
+	}
 
 	addr := os.Getenv("LISTEN_ADDR")
 	if addr == "" {

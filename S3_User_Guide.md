@@ -25,7 +25,7 @@ DELETE /{bucket}/{key}      删除文件
 
 ### 方式 B：单 Bucket 服务器（独立端口）
 
-`127.26.7.10:8080` 运行一个固定 bucket 为 `mybucket` 的服务器，路径即为 key：
+通过环境变量 `AZURE_S3_ADDR`（留空则不启动，例：`127.26.7.10:8080`）运行固定 bucket 为 `AZURE_S3_BUCKET`（默认 `mybucket`）的服务器，路径即为 key：
 
 ```
 PUT /path/to/file           上传到 mybucket/path/to/file
@@ -35,6 +35,21 @@ DELETE /path/to/file        删除
 ```
 
 适合将整个端口绑定到一个域名/Nginx 的场景。
+
+### 方式 C：p.sda1.dev 图片专用单 Bucket 服务器（只收图片）
+
+通过环境变量 `SDA1_S3_ADDR`（留空则不启动，例：`127.26.7.11:8080`）运行固定 bucket 为 `SDA1_S3_BUCKET`（默认 `images`）的只收图片 S3 服务：
+- 仅放行魔数为 `png / jpg / webp / gif / bmp` 且 `≤ 5 MB` 的图片（非图片返回 `415 InvalidImageFormat`，超限返回 `413 EntityTooLarge`）。
+- 与 Azure S3 **共享同一个 `paths.db`** 保存路径映射（`bucket/key -> 上游路径`）；去重索引单独使用 `SDA1_S3_HASHES_DB`（默认 `sda1_hashes.db`，因与 Azure `hashes.db` 存的值语义不同）。
+- `DELETE` 为逻辑删除（删 `paths.db` 映射，随后 `GET`/`HEAD` 返回 `404 NoSuchKey`）；`p.sda1.dev` 上游不支持物理删除。
+- 默认无需 token（`SDA1_S3_AUTH_TOKEN` 留空即关闭鉴权，不与 Azure 的 `S3_AUTH_TOKEN` 耦合）；如需开启 Bearer 鉴权，设置 `SDA1_S3_AUTH_TOKEN`。主服务 `/:bucket/*key` 也可通过 `?dest=p.sda1.dev` 切换到该后端。
+
+```bash
+# 默认无 token 直传
+curl -X PUT http://127.26.7.11:8080/avatars/cat.png \
+  -H "Content-Type: image/png" \
+  --data-binary @cat.png
+```
 
 ---
 

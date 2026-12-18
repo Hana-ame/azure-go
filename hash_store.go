@@ -50,6 +50,7 @@ func NewSQLitePathStore(dbPath string) (*SQLitePathStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open path db: %w", err)
 	}
+	db.SetMaxOpenConns(1)
 
 	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS paths (path TEXT PRIMARY KEY, id TEXT NOT NULL)`)
 	if err != nil {

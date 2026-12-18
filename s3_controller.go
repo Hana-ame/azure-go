@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"crypto/md5"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 
+	"github.com/Hana-ame/azure-go/psda1proxy"
 	"github.com/Hana-ame/azure-go/storage"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -18,6 +20,7 @@ import (
 type S3Controller struct {
 	driver      storage.StorageDriver
 	localDriver storage.StorageDriver
+	sda1Driver  storage.StorageDriver
 }
 
 func NewS3Controller(driver storage.StorageDriver) *S3Controller {
@@ -28,9 +31,20 @@ func (s *S3Controller) SetLocalDriver(drv storage.StorageDriver) {
 	s.localDriver = drv
 }
 
+func (s *S3Controller) SetSda1Driver(drv storage.StorageDriver) {
+	s.sda1Driver = drv
+}
+
 func (s *S3Controller) s3Driver(c *gin.Context) storage.StorageDriver {
-	if c.Query("dest") == "local" && s.localDriver != nil {
-		return s.localDriver
+	switch c.Query("dest") {
+	case "local":
+		if s.localDriver != nil {
+			return s.localDriver
+		}
+	case "p.sda1.dev":
+		if s.sda1Driver != nil {
+			return s.sda1Driver
+		}
 	}
 	return s.driver
 }
@@ -54,7 +68,14 @@ func (s *S3Controller) PutObject(c *gin.Context) {
 
 	result, err := drv.Put(path, contentType, c.Request.Body)
 	if err != nil {
-		writeS3Error(c, http.StatusInternalServerError, "InternalError", err.Error(), path)
+		switch {
+		case errors.Is(err, psda1proxy.ErrInvalidFormat):
+			writeS3Error(c, http.StatusUnsupportedMediaType, "InvalidImageFormat", err.Error(), path)
+		case errors.Is(err, errFileTooBig):
+			writeS3Error(c, http.StatusRequestEntityTooLarge, "EntityTooLarge", err.Error(), path)
+		default:
+			writeS3Error(c, http.StatusInternalServerError, "InternalError", err.Error(), path)
+		}
 		return
 	}
 
@@ -95,9 +116,10 @@ func (s *S3Controller) GetObject(c *gin.Context) {
 	hash := md5.Sum(bodyBytes)
 	etag := `"` + hex.EncodeToString(hash[:]) + `"`
 
+	_ = contentLength
 	c.Header("ETag", etag)
 	c.Header("x-amz-request-id", uuid.New().String())
-	c.DataFromReader(http.StatusOK, contentLength, contentType, bytes.NewReader(bodyBytes), nil)
+	c.DataFromReader(http.StatusOK, int64(len(bodyBytes)), contentType, bytes.NewReader(bodyBytes), nil)
 }
 
 // DeleteObject handles DELETE /:bucket/*key
