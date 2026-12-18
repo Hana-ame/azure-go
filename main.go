@@ -268,7 +268,7 @@ func main() {
 		sda1Addr := os.Getenv("SDA1_S3_ADDR")
 		sda1Bucket := os.Getenv("SDA1_S3_BUCKET")
 		if sda1Bucket == "" {
-			sda1Bucket = "images"
+			sda1Bucket = "sda1"
 		}
 		if sda1Addr != "" {
 			go func() {

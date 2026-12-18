@@ -31,7 +31,7 @@ AZURE_DISABLE=true LISTEN_ADDR=0.0.0.0:8080 LOCAL_STORAGE_PATH=./data SALT=mysec
 | `LOCAL_PUBLIC_URL` | 本地文件公开 URL 前缀 | 自动从请求 Host 推断 |
 | `LISTEN_ADDR` | 监听地址 | `:8080` |
 | `SDA1_S3_ADDR` | `p.sda1.dev` 图片专用 S3 单 bucket 监听地址（留空不启动独立端口） | 空（禁用） |
-| `SDA1_S3_BUCKET` | `p.sda1.dev` 图片专用 S3 固定 bucket 名 | `images` |
+| `SDA1_S3_BUCKET` | `p.sda1.dev` 图片专用 S3 固定 bucket 名 | `sda1` |
 | `SDA1_S3_HASHES_DB` | 上传前 MD5 去重索引 SQLite 文件（路径映射复用 `paths.db`） | `sda1_hashes.db` |
 | `SDA1_S3_AUTH_TOKEN` | `SDA1_S3_ADDR` Bearer Token（留空即无需 token） | 空（无鉴权） |
 | `AZURE_S3_ADDR` | Azure 单 bucket 监听地址（留空不启动独立端口） | 空（禁用） |
@@ -92,9 +92,9 @@ curl -X GET 'https://upload.moonchan.xyz/local/1700000000/abc123.jpg?delete=<has
 支持 `PUT` / `GET` / `HEAD` / `DELETE`（未实现 SigV4 与 `ListObjects`）。详见 [S3_User_Guide.md](./S3_User_Guide.md)。
 
 - **主服务多 bucket**：`/:bucket/*key`（默认 Azure；支持 `?dest=local` 和 `?dest=p.sda1.dev`，无需 token）
-- **`p.sda1.dev` 图片专用单 bucket**：通过 `.env` / 环境变量 `SDA1_S3_ADDR` 指定监听地址（留空不启独立端口，例：`127.26.7.11:8080`），固定 bucket 为 `SDA1_S3_BUCKET`（默认 `images`），**默认无需 token**，不与 `S3_AUTH_TOKEN` 耦合；如需开启鉴权请设置 `SDA1_S3_AUTH_TOKEN`。
+- **`p.sda1.dev` 图片专用单 bucket**：通过 `.env` / 环境变量 `SDA1_S3_ADDR` 指定监听地址（留空不启独立端口，例：`127.26.7.11:8080`），固定 bucket 为 `SDA1_S3_BUCKET`（默认 `sda1`），**默认无需 token**，不与 `S3_AUTH_TOKEN` 耦合；如需开启鉴权请设置 `SDA1_S3_AUTH_TOKEN`。
   - **只收图片**：按前 16 字节魔数校验（仅放行 `png / jpg / webp / gif / bmp`，伪造 `Content-Type` 的非图片或 `avif` 返回 `415 InvalidImageFormat`），上限 `5 MB`（超限返回 `413 EntityTooLarge`）。
-  - **DB 路径映射与去重**：与 Azure S3 **共享同一个 `paths.db`**（保存 `bucket/key -> 上游 ID/路径`；请用不同 bucket 名如 `images` 与 `mybucket` 区分）。去重索引单独使用 `sda1_hashes.db`（存 `md5 -> p.sda1.dev 路径`，避免与 Azure `hashes.db` 的 `md5 -> 逻辑路径` 语义冲突），上传前命中直接返回 `x-amz-dedup-path`。
+  - **DB 路径映射与去重**：与 Azure S3 **共享同一个 `paths.db`**（保存 `bucket/key -> 上游 ID/路径`；请用不同 bucket 名如 `sda1` 与 `mybucket` 区分）。去重索引单独使用 `sda1_hashes.db`（存 `md5 -> p.sda1.dev 路径`，避免与 Azure `hashes.db` 的 `md5 -> 逻辑路径` 语义冲突），上传前命中直接返回 `x-amz-dedup-path`。
   - **逻辑删除**：`DELETE` 删除 `paths.db` 中对应映射（随后 `GET`/`HEAD` 返回 `404 NoSuchKey`）；`p.sda1.dev` 上游不支持物理删除。
 
 ```bash
@@ -154,6 +154,6 @@ python upload.py -a photo.jpg        # 自动上传，无需确认
                         ├── 本地文件系统 (?dest=local)
                         ├── PSDA1 (p.sda1.dev，严格仅限图片)
                         └── S3 兼容 (/:bucket/*key?dest=local|p.sda1.dev)
-         独立 S3 单 bucket (SDA1_S3_ADDR, bucket=images, 默认无 token)
+         独立 S3 单 bucket (SDA1_S3_ADDR, bucket=sda1, 默认无 token)
                         └── 魔数校验 (≤5MB) → paths.db (共享) / sda1_hashes.db → p.sda1.dev
 ```
