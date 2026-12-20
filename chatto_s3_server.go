@@ -8,8 +8,8 @@ package main
 //	HEAD /{bucket}                     HeadBucket (200 for the configured bucket, 404 otherwise)
 //	PUT  /{bucket}                     CreateBucket (idempotent 200)
 //	GET  /{bucket}?list-type=2&...     ListObjectsV2 (prefix, delimiter, max-keys, pagination)
-//	PUT  /{bucket}/{key}               PutObject (image-only, always stored as WebP)
-//	GET  /{bucket}/{key}               GetObject
+//	PUT  /{bucket}/{key}               PutObject (image-only, stored as WebP; non-image -> 403 AccessDenied)
+//	GET  /{bucket}/{key}               GetObject (Range, If-None-Match, response-* overrides)
 //	HEAD /{bucket}/{key}               HeadObject
 //	DELETE /{bucket}/{key}             DeleteObject (204, logical delete)
 //
@@ -187,7 +187,9 @@ func (s *ChattoS3Server) putObject(w http.ResponseWriter, r *http.Request, key s
 	if err != nil {
 		switch {
 		case errors.Is(err, errS3UnsupportedImage):
-			s.writeError(w, r, http.StatusUnsupportedMediaType, "InvalidImageFormat", err.Error(), resource)
+			// chatto is image-only: anything that is not a decodable image is
+			// forbidden (S3 AccessDenied, 403).
+			s.writeError(w, r, http.StatusForbidden, "AccessDenied", err.Error(), resource)
 		case errors.Is(err, errS3ObjectTooLarge):
 			s.writeError(w, r, http.StatusRequestEntityTooLarge, "EntityTooLarge", err.Error(), resource)
 		case errors.Is(err, errS3MetadataTooLarge):
@@ -212,13 +214,146 @@ func (s *ChattoS3Server) getObject(w http.ResponseWriter, r *http.Request, key s
 	}
 	defer body.Close()
 
-	s.setObjectHeaders(w, meta)
-	w.WriteHeader(http.StatusOK)
-	if meta.Size <= 0 {
+	// Conditional GET: If-None-Match matching the stored ETag answers 304.
+	if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" && etagMatches(inm, meta.ETag) {
+		s.setObjectHeaders(w, meta)
+		applyResponseOverrides(w, r)
+		w.Header().Del("Content-Length")
+		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	if _, err := io.CopyN(w, body, meta.Size); err != nil {
+
+	start, length := int64(0), meta.Size
+	status := http.StatusOK
+	if rangeHeader := r.Header.Get("Range"); rangeHeader != "" && meta.Size > 0 {
+		rngStart, rngEnd, valid, unsatisfiable := parseByteRange(rangeHeader, meta.Size)
+		if unsatisfiable {
+			w.Header().Set("Content-Range", "bytes */"+strconv.FormatInt(meta.Size, 10))
+			s.writeError(w, r, http.StatusRequestedRangeNotSatisfiable, "InvalidRange", "The requested range is not satisfiable", resource)
+			return
+		}
+		if valid {
+			start = rngStart
+			length = rngEnd - rngStart + 1
+			status = http.StatusPartialContent
+		}
+	}
+
+	s.setObjectHeaders(w, meta)
+	applyResponseOverrides(w, r)
+	if status == http.StatusPartialContent {
+		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+		w.Header().Set("Content-Range", "bytes "+strconv.FormatInt(start, 10)+"-"+strconv.FormatInt(start+length-1, 10)+"/"+strconv.FormatInt(meta.Size, 10))
+	}
+	w.WriteHeader(status)
+	if length <= 0 {
+		return
+	}
+	if start > 0 {
+		if _, err := io.CopyN(io.Discard, body, start); err != nil {
+			log.Printf("[ChattoS3] GET %s: skip to range start failed: %v", resource, err)
+			return
+		}
+	}
+	if _, err := io.CopyN(w, body, length); err != nil {
 		log.Printf("[ChattoS3] GET %s: stream body failed: %v", resource, err)
+	}
+}
+
+// etagMatches reports whether an If-None-Match header value matches etag.
+func etagMatches(header, etag string) bool {
+	if etag == "" {
+		return false
+	}
+	want := strings.Trim(etag, `"`)
+	for _, part := range strings.Split(header, ",") {
+		p := strings.TrimSpace(part)
+		if p == "*" {
+			return true
+		}
+		p = strings.TrimPrefix(p, "W/")
+		if p == etag || strings.Trim(p, `"`) == want {
+			return true
+		}
+	}
+	return false
+}
+
+// parseByteRange parses a single RFC 7233 byte range ("bytes=A-B", "bytes=A-",
+// "bytes=-N"). valid=false with unsatisfiable=false means the header should be
+// ignored (malformed or multi-range, like S3 does); unsatisfiable=true means
+// the request should be answered with 416 InvalidRange.
+func parseByteRange(header string, size int64) (start, end int64, valid, unsatisfiable bool) {
+	const prefix = "bytes="
+	if !strings.HasPrefix(header, prefix) || size <= 0 {
+		return 0, 0, false, false
+	}
+	spec := strings.TrimSpace(strings.TrimPrefix(header, prefix))
+	if spec == "" || strings.Contains(spec, ",") {
+		return 0, 0, false, false
+	}
+	parts := strings.SplitN(spec, "-", 2)
+	if len(parts) != 2 {
+		return 0, 0, false, false
+	}
+	a, b := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+	switch {
+	case a == "" && b == "":
+		return 0, 0, false, false
+	case a == "": // suffix range: last N bytes
+		n, err := strconv.ParseInt(b, 10, 64)
+		if err != nil {
+			return 0, 0, false, false
+		}
+		if n <= 0 {
+			return 0, 0, false, true
+		}
+		if n > size {
+			n = size
+		}
+		return size - n, size - 1, true, false
+	case b == "": // open-ended range
+		s, err := strconv.ParseInt(a, 10, 64)
+		if err != nil || s < 0 {
+			return 0, 0, false, false
+		}
+		if s >= size {
+			return 0, 0, false, true
+		}
+		return s, size - 1, true, false
+	default:
+		s, err1 := strconv.ParseInt(a, 10, 64)
+		e, err2 := strconv.ParseInt(b, 10, 64)
+		if err1 != nil || err2 != nil || s < 0 || e < s {
+			return 0, 0, false, false
+		}
+		if s >= size {
+			return 0, 0, false, true
+		}
+		if e >= size {
+			e = size - 1
+		}
+		return s, e, true, false
+	}
+}
+
+// applyResponseOverrides applies the presigned-URL response-* query overrides
+// that GetObject supports (chatto signs response-cache-control=private,
+// no-store on every presigned attachment URL).
+func applyResponseOverrides(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	h := w.Header()
+	for param, header := range map[string]string{
+		"response-cache-control":       "Cache-Control",
+		"response-content-disposition": "Content-Disposition",
+		"response-content-encoding":    "Content-Encoding",
+		"response-content-language":    "Content-Language",
+		"response-content-type":        "Content-Type",
+		"response-expires":             "Expires",
+	} {
+		if v := q.Get(param); v != "" {
+			h.Set(header, v)
+		}
 	}
 }
 

@@ -19,6 +19,12 @@ const (
 	webpEncodeTimeout = 60 * time.Second
 )
 
+// webpFitQualities is the libwebp quality ladder used by ConvertToFit when
+// the first-pass WebP is larger than the stored-object cap (p.sda1.dev's
+// 5 MiB limit). The first quality whose output fits wins; otherwise the
+// smallest output is returned so the caller can answer 413.
+var webpFitQualities = []string{"85", "75", "65", "55", "45", "35"}
+
 // ErrImageDecode is returned by webpConverter when ffmpeg cannot decode or
 // encode the supplied bytes (corrupt image, unsupported codec, ...). Callers
 // map it to a client error; infrastructure problems (missing ffmpeg, temp file
@@ -83,6 +89,31 @@ func (c *webpConverter) Available() bool {
 // because ffmpeg needs a seekable input for AVIF / animated WebP containers,
 // and the output also goes to a temp file.
 func (c *webpConverter) Convert(ctx context.Context, data []byte) ([]byte, error) {
+	return c.convertWithQuality(ctx, data, webpEncodeQuality)
+}
+
+// ConvertToFit encodes data as WebP and, when the first pass exceeds
+// maxBytes, retries with progressively lower libwebp quality steps. It
+// returns the first output that fits; if none fits, the smallest WebP
+// produced is returned and the caller decides what to do with it.
+func (c *webpConverter) ConvertToFit(ctx context.Context, data []byte, maxBytes int) ([]byte, error) {
+	var smallest []byte
+	for _, quality := range webpFitQualities {
+		out, err := c.convertWithQuality(ctx, data, quality)
+		if err != nil {
+			return nil, err
+		}
+		if len(smallest) == 0 || len(out) < len(smallest) {
+			smallest = out
+		}
+		if maxBytes <= 0 || len(out) <= maxBytes {
+			return out, nil
+		}
+	}
+	return smallest, nil
+}
+
+func (c *webpConverter) convertWithQuality(ctx context.Context, data []byte, quality string) ([]byte, error) {
 	if c == nil || c.ffmpegPath == "" {
 		return nil, errors.New("ffmpeg not available")
 	}
@@ -104,7 +135,7 @@ func (c *webpConverter) Convert(ctx context.Context, data []byte) ([]byte, error
 		"-v", "error", "-y",
 		"-i", inPath,
 		"-c:v", "libwebp",
-		"-q:v", webpEncodeQuality,
+		"-q:v", quality,
 		"-loop", "0",
 		"-f", "webp", outPath)
 	var stderr bytes.Buffer

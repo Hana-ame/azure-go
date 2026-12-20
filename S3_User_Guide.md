@@ -39,9 +39,10 @@ DELETE /path/to/file        删除
   - `HEAD /{bucket}`（HeadBucket）、`PUT /{bucket}`（CreateBucket，幂等 200）、`GET /`（ListBuckets，只列该桶）
   - `GET /{bucket}?list-type=2`（ListObjectsV2：`prefix` / `delimiter` / `max-keys` / `continuation-token` / `start-after`，`NextContinuationToken` 分页）
   - `PUT /{bucket}/{key}`、`GET /{bucket}/{key}`、`HEAD /{bucket}/{key}`、`DELETE /{bucket}/{key}`（逻辑删除返回 204；`p.sda1.dev` 上游不支持物理删除）
-- 错误为 S3 XML 格式（`NoSuchKey` / `NoSuchBucket` / `InvalidImageFormat` / `EntityTooLarge` / `AccessDenied` …）；响应带 `ETag`（存储内容 MD5）、`Last-Modified`、`x-amz-meta-*`（PUT 时的 `x-amz-meta-*` 请求头原样回放）。
-- **只收图片，统一存 WebP**：按魔数放行 `png / jpeg / webp / gif / bmp / avif / heic`；`webp` 原样存，其余用 `ffmpeg`（`SDA1_S3_FFMPEG`，默认 `ffmpeg`）转成 WebP（`-c:v libwebp -q:v 85 -loop 0`，动图 GIF / 动画 WebP / AVIF 保留动画）。非图片、以及无法解码的图片返回 `415 InvalidImageFormat`；AVIF 会被转码，不会以 AVIF 落盘。
-- 大小限制：请求体 ≤ 20 MiB（与旧 s3-proxy 的 `max_object_bytes` 一致），超限 `413 EntityTooLarge`；转码后的 WebP ≤ 5 MiB（`p.sda1.dev` 单文件上限），超限同样 `413`。
+  - `GET` 支持单段 `Range`（`bytes=A-B` / `bytes=A-` / `bytes=-N` → `206` + `Content-Range`，不可满足 → `416 InvalidRange`，多段/格式错按 S3 惯例忽略返回 `200` 全量）、`If-None-Match`（命中 `ETag` → `304`），以及预签名 URL 的 `response-cache-control` / `response-content-type` / `response-content-disposition` / `response-content-encoding` / `response-content-language` / `response-expires` 响应头覆盖。
+- 错误为 S3 XML 格式（`NoSuchKey` / `NoSuchBucket` / `AccessDenied` / `EntityTooLarge` / `InvalidRange` …）；响应带 `ETag`（存储内容 MD5）、`Last-Modified`、`x-amz-meta-*`（PUT 时的 `x-amz-meta-*` 请求头原样回放）。
+- **只收图片，统一存 WebP（图片以外一律禁止）**：按魔数放行 `png / jpeg / webp / gif / bmp / avif / heic`；`webp` 原样存，其余用 `ffmpeg`（`SDA1_S3_FFMPEG`，默认 `ffmpeg`）转成 WebP（`-c:v libwebp -q:v 85 -loop 0`，动图 GIF / 动画 WebP / AVIF 保留动画）。非图片（视频、音频、文本、SVG/PDF 等一切非图片）以及无法解码的图片返回 `403 AccessDenied`（code=`AccessDenied`，消息 `only image uploads are accepted`），不会触达上游；AVIF 会被转码，不会以 AVIF 落盘。
+- 大小限制：请求体 ≤ 25 MiB（与 chatto 的 `core.assets.max_upload_size = '25MB'` 对齐），超限 `413 EntityTooLarge`；转码后的 WebP ≤ 5 MiB（`p.sda1.dev` 单文件上限）。首次转码（q=85）超过 5 MiB 时按 `85 → 75 → 65 → 55 → 45 → 35` 逐级降低 libwebp 质量重试，取第一个 ≤ 5 MiB 的结果；全部仍超限才返回 `413`。超过 5 MiB 的原生 WebP 也会重新编码压到限制内。
 - 去重与映射：内容 MD5 去重走 `SDA1_S3_HASHES_DB`（默认 `sda1_hashes.db`）；对象大小 / Content-Type / ETag / Last-Modified / `x-amz-meta-*` 记录在 `SDA1_S3_META_DB`（默认 `sda1_meta.db`），供 ListObjectsV2 与 GET/HEAD 使用；路径映射仍写共享 `paths.db`（键为 `<bucket>/<key>`，与旧 s3-proxy 的物理键一致）。上传给 `p.sda1.dev` 的文件名以 `.webp` 结尾，保证回源 `Content-Type: image/webp`。
 
 #### B2. 旧扁平模式（未设置 `SDA1_S3_ACCESS_KEY` / `SDA1_S3_SECRET_KEY`）

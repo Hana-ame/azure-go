@@ -16,11 +16,12 @@ import (
 
 const (
 	// chattoS3MaxInputBytes caps the request body of a PutObject. It matches
-	// the old s3-proxy max_object_bytes (20 MiB) so existing chatto upload
-	// behaviour is unchanged.
-	chattoS3MaxInputBytes = 20 << 20
+	// chatto's core.assets.max_upload_size ('25MB' = 25 MiB), which is the
+	// largest upload chatto will ever forward to S3.
+	chattoS3MaxInputBytes = 25 << 20
 	// chattoS3MaxOutputBytes is the size cap of the stored (WebP) object: it
-	// must fit p.sda1.dev's 5 MB per-file limit.
+	// must fit p.sda1.dev's 5 MB per-file limit. Images whose first-pass WebP
+	// exceeds this are re-encoded with lower libwebp quality steps.
 	chattoS3MaxOutputBytes = sda1MaxImageBytes
 	// chattoS3MaxUserMetaBytes bounds the total size of x-amz-meta-* values.
 	chattoS3MaxUserMetaBytes = 4 << 10
@@ -37,6 +38,14 @@ var (
 // production implementation; tests substitute a stub.
 type imageTranscoder interface {
 	Convert(ctx context.Context, data []byte) ([]byte, error)
+}
+
+// imageFitter is implemented by transcoders that can re-encode an image to
+// fit a stored-object size cap (adaptive WebP quality). When a transcoder does
+// not implement it, PutObject falls back to Convert and rejects oversized
+// output with errS3ObjectTooLarge.
+type imageFitter interface {
+	ConvertToFit(ctx context.Context, data []byte, maxBytes int) ([]byte, error)
 }
 
 // ChattoS3Backend stores chatto's S3 bucket on top of p.sda1.dev:
@@ -113,11 +122,22 @@ func (b *ChattoS3Backend) PutObject(ctx context.Context, key string, data []byte
 	}
 
 	stored := data
-	if format != "webp" {
+	if format == "webp" && len(data) <= chattoS3MaxOutputBytes {
+		// Already an acceptable WebP: stored untouched.
+	} else {
+		// Non-WebP inputs are transcoded; an oversized WebP is re-encoded
+		// down to fit. Both go through ConvertToFit when the transcoder
+		// supports adaptive quality.
 		if b.transcoder == nil {
 			return nil, errors.New("chatto s3: image transcoder not configured")
 		}
-		out, err := b.transcoder.Convert(ctx, data)
+		var out []byte
+		var err error
+		if fitter, ok := b.transcoder.(imageFitter); ok {
+			out, err = fitter.ConvertToFit(ctx, data, chattoS3MaxOutputBytes)
+		} else {
+			out, err = b.transcoder.Convert(ctx, data)
+		}
 		if err != nil {
 			if errors.Is(err, ErrImageDecode) {
 				return nil, fmt.Errorf("%w: %v", errS3UnsupportedImage, err)

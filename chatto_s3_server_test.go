@@ -6,6 +6,7 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/gif"
@@ -35,8 +36,10 @@ const (
 // stubWebPConverter mimics webpConverter deterministically without ffmpeg.
 type stubWebPConverter struct {
 	calls     int
+	fitCalls  int
 	lastInput []byte
 	out       []byte // when set, returned verbatim (must start with a WebP header)
+	fitOut    []byte // when set, returned verbatim by ConvertToFit
 	err       error
 }
 
@@ -53,6 +56,14 @@ func (c *stubWebPConverter) Convert(_ context.Context, data []byte) ([]byte, err
 	out := []byte("RIFF\x00\x00\x00\x00WEBP")
 	out = append(out, []byte("STUB"+hex.EncodeToString(sum[:]))...)
 	return out, nil
+}
+
+func (c *stubWebPConverter) ConvertToFit(ctx context.Context, data []byte, _ int) ([]byte, error) {
+	c.fitCalls++
+	if c.fitOut != nil {
+		return c.fitOut, nil
+	}
+	return c.Convert(ctx, data)
 }
 
 func newTestChattoS3(t *testing.T) (*ChattoS3Server, *fakeSDA1Upstream, *SQLitePathStore, *ObjectMetaStore, *stubWebPConverter) {
@@ -243,14 +254,14 @@ func TestChattoS3_SDKCompatibility(t *testing.T) {
 		t.Fatalf("avif upload should be transcoded, calls=%d", conv.calls)
 	}
 
-	// ---- non-image upload is rejected (415) and never reaches upstream ----
+	// ---- non-image upload is forbidden (403 AccessDenied) and never reaches upstream ----
 	putsBefore := up.puts
 	_, err = client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket: aws.String("chatto"), Key: aws.String("attachments/evil.mp4"),
 		Body: bytes.NewReader([]byte("this is not an image")), ContentLength: aws.Int64(20),
 		ContentType: aws.String("video/mp4"),
 	})
-	requireAPIError(t, err, "InvalidImageFormat", http.StatusUnsupportedMediaType)
+	requireAPIError(t, err, "AccessDenied", http.StatusForbidden)
 	if up.puts != putsBefore {
 		t.Fatalf("rejected upload reached upstream")
 	}
@@ -331,6 +342,9 @@ func TestChattoS3_SDKCompatibility(t *testing.T) {
 	if ct := resp.Header.Get("Content-Type"); ct != "image/webp" {
 		t.Fatalf("presigned GET Content-Type = %q", ct)
 	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "private, no-store" {
+		t.Fatalf("presigned GET Cache-Control = %q, want private, no-store", cc)
+	}
 	// tampered signature must be rejected
 	tampered := strings.Replace(presigned.URL, "X-Amz-Signature=", "X-Amz-Signature=0", 1)
 	resp2, err := http.Get(tampered)
@@ -392,7 +406,7 @@ func keysOf(objs []types.Object) []string {
 }
 
 func TestChattoS3_SizeLimits(t *testing.T) {
-	t.Run("input over 20MiB rejected with 413", func(t *testing.T) {
+	t.Run("input over 25MiB rejected with 413", func(t *testing.T) {
 		srv, up, _, _, _ := newTestChattoS3(t)
 		ts := httptest.NewServer(srv)
 		defer ts.Close()
@@ -410,10 +424,11 @@ func TestChattoS3_SizeLimits(t *testing.T) {
 		}
 	})
 
-	t.Run("stored webp over 5MiB rejected with 413", func(t *testing.T) {
+	t.Run("stored webp over 5MiB rejected with 413 when quality ladder cannot fit", func(t *testing.T) {
 		srv, up, _, _, conv := newTestChattoS3(t)
 		out := append([]byte("RIFF\x00\x00\x00\x00WEBP"), make([]byte, chattoS3MaxOutputBytes)...)
 		conv.out = out
+		conv.fitOut = out
 		ts := httptest.NewServer(srv)
 		defer ts.Close()
 		client := newChattoS3Client(ts.URL, chattoTestAK, chattoTestSK)
@@ -424,12 +439,42 @@ func TestChattoS3_SizeLimits(t *testing.T) {
 			Body: bytes.NewReader(pngData), ContentLength: aws.Int64(int64(len(pngData))),
 		})
 		requireAPIError(t, err, "EntityTooLarge", http.StatusRequestEntityTooLarge)
+		if conv.fitCalls != 1 {
+			t.Fatalf("ConvertToFit calls = %d, want 1", conv.fitCalls)
+		}
 		if up.puts != 0 {
 			t.Fatalf("oversize output reached upstream")
 		}
 	})
 
-	t.Run("undecodable image rejected with 415", func(t *testing.T) {
+	t.Run("oversize first pass is re-encoded down to fit", func(t *testing.T) {
+		srv, up, ps, _, conv := newTestChattoS3(t)
+		conv.out = append([]byte("RIFF\x00\x00\x00\x00WEBP"), make([]byte, chattoS3MaxOutputBytes)...) // q85 too big
+		fitted := []byte("RIFF\x10\x00\x00\x00WEBPsmaller-webp-body")
+		conv.fitOut = fitted
+		ts := httptest.NewServer(srv)
+		defer ts.Close()
+		client := newChattoS3Client(ts.URL, chattoTestAK, chattoTestSK)
+
+		pngData := []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 1}
+		if _, err := client.PutObject(context.Background(), &s3.PutObjectInput{
+			Bucket: aws.String("chatto"), Key: aws.String("attachments/fit"),
+			Body: bytes.NewReader(pngData), ContentLength: aws.Int64(int64(len(pngData))),
+		}); err != nil {
+			t.Fatalf("PutObject fit: %v", err)
+		}
+		if conv.fitCalls != 1 || conv.calls != 0 {
+			t.Fatalf("fitCalls=%d calls=%d, want 1/0", conv.fitCalls, conv.calls)
+		}
+		if up.puts != 1 || !bytes.Equal(up.stored["17/obj-1.png"], fitted) {
+			t.Fatalf("fitted webp was not uploaded (puts=%d)", up.puts)
+		}
+		if remote, _ := ps.Lookup("chatto/attachments/fit"); remote == "" {
+			t.Fatalf("missing paths.db row for fitted upload")
+		}
+	})
+
+	t.Run("undecodable image is forbidden (403)", func(t *testing.T) {
 		srv, up, _, _, conv := newTestChattoS3(t)
 		conv.err = ErrImageDecode
 		ts := httptest.NewServer(srv)
@@ -441,11 +486,114 @@ func TestChattoS3_SizeLimits(t *testing.T) {
 			Bucket: aws.String("chatto"), Key: aws.String("attachments/broken"),
 			Body: bytes.NewReader(pngData), ContentLength: aws.Int64(int64(len(pngData))),
 		})
-		requireAPIError(t, err, "InvalidImageFormat", http.StatusUnsupportedMediaType)
+		requireAPIError(t, err, "AccessDenied", http.StatusForbidden)
 		if up.puts != 0 {
 			t.Fatalf("undecodable upload reached upstream")
 		}
 	})
+}
+
+func TestChattoS3_RangeAndConditional(t *testing.T) {
+	srv, _, _, _, _ := newTestChattoS3(t)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	ctx := context.Background()
+	client := newChattoS3Client(ts.URL, chattoTestAK, chattoTestSK)
+
+	pngData := []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 9, 8, 7}
+	if _, err := client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String("chatto"), Key: aws.String("attachments/range"),
+		Body: bytes.NewReader(pngData), ContentLength: aws.Int64(int64(len(pngData))),
+	}); err != nil {
+		t.Fatalf("PutObject: %v", err)
+	}
+	getOut, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String("chatto"), Key: aws.String("attachments/range")})
+	if err != nil {
+		t.Fatalf("GetObject: %v", err)
+	}
+	stored, _ := io.ReadAll(getOut.Body)
+	getOut.Body.Close()
+	etag := aws.ToString(getOut.ETag)
+
+	presigner := s3.NewPresignClient(client)
+	presigned, err := presigner.PresignGetObject(ctx, &s3.GetObjectInput{
+		Bucket:               aws.String("chatto"),
+		Key:                  aws.String("attachments/range"),
+		ResponseCacheControl: aws.String("private, no-store"),
+	}, s3.WithPresignExpires(5*time.Minute))
+	if err != nil {
+		t.Fatalf("PresignGetObject: %v", err)
+	}
+	do := func(hdr map[string]string) (*http.Response, []byte) {
+		req, err := http.NewRequest(http.MethodGet, presigned.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return resp, b
+	}
+
+	// full presigned GET: Cache-Control override + full body
+	resp, body := do(nil)
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(body, stored) {
+		t.Fatalf("presigned GET status=%d len=%d", resp.StatusCode, len(body))
+	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "private, no-store" {
+		t.Fatalf("Cache-Control = %q", cc)
+	}
+
+	// prefix range
+	resp, body = do(map[string]string{"Range": "bytes=0-3"})
+	if resp.StatusCode != http.StatusPartialContent || !bytes.Equal(body, stored[:4]) {
+		t.Fatalf("prefix range status=%d body=%q", resp.StatusCode, body)
+	}
+	if cr := resp.Header.Get("Content-Range"); cr != fmt.Sprintf("bytes 0-3/%d", len(stored)) {
+		t.Fatalf("prefix range Content-Range = %q", cr)
+	}
+	if cl := resp.Header.Get("Content-Length"); cl != "4" {
+		t.Fatalf("prefix range Content-Length = %q", cl)
+	}
+
+	// suffix range
+	resp, body = do(map[string]string{"Range": "bytes=-4"})
+	if resp.StatusCode != http.StatusPartialContent || !bytes.Equal(body, stored[len(stored)-4:]) {
+		t.Fatalf("suffix range status=%d body=%q", resp.StatusCode, body)
+	}
+
+	// open-ended range
+	resp, body = do(map[string]string{"Range": "bytes=5-"})
+	if resp.StatusCode != http.StatusPartialContent || !bytes.Equal(body, stored[5:]) {
+		t.Fatalf("open-ended range status=%d body=%q", resp.StatusCode, body)
+	}
+
+	// unsatisfiable range -> 416 InvalidRange
+	resp, body = do(map[string]string{"Range": fmt.Sprintf("bytes=%d-", len(stored))})
+	if resp.StatusCode != http.StatusRequestedRangeNotSatisfiable || !strings.Contains(string(body), "InvalidRange") {
+		t.Fatalf("unsatisfiable range status=%d body=%q", resp.StatusCode, body)
+	}
+	if cr := resp.Header.Get("Content-Range"); cr != fmt.Sprintf("bytes */%d", len(stored)) {
+		t.Fatalf("unsatisfiable range Content-Range = %q", cr)
+	}
+
+	// multi-range is ignored (S3 serves the whole object)
+	resp, body = do(map[string]string{"Range": "bytes=0-1,3-4"})
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(body, stored) {
+		t.Fatalf("multi-range status=%d len=%d", resp.StatusCode, len(body))
+	}
+
+	// If-None-Match matching the stored ETag -> 304
+	resp, _ = do(map[string]string{"If-None-Match": etag})
+	if resp.StatusCode != http.StatusNotModified {
+		t.Fatalf("If-None-Match status=%d, want 304", resp.StatusCode)
+	}
 }
 
 func TestSniffImageFormat(t *testing.T) {
@@ -503,6 +651,11 @@ func TestWebPConverter_RealFFmpeg(t *testing.T) {
 	}
 	if bytes.Contains(webpOut, []byte("ANIM")) {
 		t.Fatalf("static png produced an animated webp")
+	}
+	// ConvertToFit returns a WebP that respects the requested cap.
+	fitOut, err := conv.ConvertToFit(ctx, pngBuf.Bytes(), len(webpOut))
+	if err != nil || !isWebPBytes(fitOut) || len(fitOut) > len(webpOut) {
+		t.Fatalf("ConvertToFit: err=%v len=%d cap=%d", err, len(fitOut), len(webpOut))
 	}
 
 	// animated GIF (2 frames) keeps its animation as WebP
