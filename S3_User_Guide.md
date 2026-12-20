@@ -25,19 +25,42 @@ HEAD /path/to/file          元数据
 DELETE /path/to/file        删除
 ```
 
-### 方式 B：p.sda1.dev 图片专用独立地址（`SDA1_S3_ADDR`，只收图片）
+### 方式 B：p.sda1.dev 图片桶（`SDA1_S3_ADDR`，只收图片）
 
-通过环境变量 `SDA1_S3_ADDR`（留空则不启动，例：`127.26.7.11:8080`）提供只收图片的扁平路径接口，内部前缀为 `SDA1_S3_BUCKET`（默认 `sda1`）：
-- 仅放行魔数为 `png / jpg / webp / gif / bmp` 且 `≤ 5 MB` 的图片（非图片返回 `415 InvalidImageFormat`，超限返回 `413 EntityTooLarge`）。
+通过环境变量 `SDA1_S3_ADDR`（留空则不启动，例：`127.26.7.11:8080`）提供基于 `p.sda1.dev` 的图片桶，内部前缀为 `SDA1_S3_BUCKET`（默认 `sda1`）。监听器有两种模式，按是否设置了 `SDA1_S3_ACCESS_KEY` + `SDA1_S3_SECRET_KEY` 自动选择：
+
+#### B1. chatto 兼容 S3 网关（v26.12.21+，`SDA1_S3_ACCESS_KEY` + `SDA1_S3_SECRET_KEY` 都非空时启用）
+
+给 chatto（aws-sdk-go-v2，path-style `BaseEndpoint`）直接当 S3 用的桶：
+
+- 路径带 bucket：`/{bucket}/{key}`；`bucket` 必须等于 `SDA1_S3_BUCKET`，否则返回 `404 NoSuchBucket`。
+- 认证：**AWS SigV4**（`Authorization: AWS4-HMAC-SHA256 ...` 头，或 `X-Amz-*` 预签名查询串）；不接受匿名与 Bearer。区域取签名 credential scope 里的值（chatto 默认 `us-east-1`）。
+- 接口：
+  - `HEAD /{bucket}`（HeadBucket）、`PUT /{bucket}`（CreateBucket，幂等 200）、`GET /`（ListBuckets，只列该桶）
+  - `GET /{bucket}?list-type=2`（ListObjectsV2：`prefix` / `delimiter` / `max-keys` / `continuation-token` / `start-after`，`NextContinuationToken` 分页）
+  - `PUT /{bucket}/{key}`、`GET /{bucket}/{key}`、`HEAD /{bucket}/{key}`、`DELETE /{bucket}/{key}`（逻辑删除返回 204；`p.sda1.dev` 上游不支持物理删除）
+- 错误为 S3 XML 格式（`NoSuchKey` / `NoSuchBucket` / `InvalidImageFormat` / `EntityTooLarge` / `AccessDenied` …）；响应带 `ETag`（存储内容 MD5）、`Last-Modified`、`x-amz-meta-*`（PUT 时的 `x-amz-meta-*` 请求头原样回放）。
+- **只收图片，统一存 WebP**：按魔数放行 `png / jpeg / webp / gif / bmp / avif / heic`；`webp` 原样存，其余用 `ffmpeg`（`SDA1_S3_FFMPEG`，默认 `ffmpeg`）转成 WebP（`-c:v libwebp -q:v 85 -loop 0`，动图 GIF / 动画 WebP / AVIF 保留动画）。非图片、以及无法解码的图片返回 `415 InvalidImageFormat`；AVIF 会被转码，不会以 AVIF 落盘。
+- 大小限制：请求体 ≤ 20 MiB（与旧 s3-proxy 的 `max_object_bytes` 一致），超限 `413 EntityTooLarge`；转码后的 WebP ≤ 5 MiB（`p.sda1.dev` 单文件上限），超限同样 `413`。
+- 去重与映射：内容 MD5 去重走 `SDA1_S3_HASHES_DB`（默认 `sda1_hashes.db`）；对象大小 / Content-Type / ETag / Last-Modified / `x-amz-meta-*` 记录在 `SDA1_S3_META_DB`（默认 `sda1_meta.db`），供 ListObjectsV2 与 GET/HEAD 使用；路径映射仍写共享 `paths.db`（键为 `<bucket>/<key>`，与旧 s3-proxy 的物理键一致）。上传给 `p.sda1.dev` 的文件名以 `.webp` 结尾，保证回源 `Content-Type: image/webp`。
+
+#### B2. 旧扁平模式（未设置 `SDA1_S3_ACCESS_KEY` / `SDA1_S3_SECRET_KEY`）
+
+- 扁平路径 `/*key`，可选 Bearer 鉴权 `SDA1_S3_AUTH_TOKEN`（留空即匿名）。
+- 仅放行魔数为 `png / jpg / webp / gif / bmp` 且 `≤ 5 MB` 的图片（非图片返回 `415 InvalidImageFormat`，超限返回 `413 EntityTooLarge`），内容不转码。
 - 与 Azure S3 **共享同一个 `paths.db`** 保存路径映射（内部键为 `<prefix>/<path>`）；去重索引单独使用 `SDA1_S3_HASHES_DB`（默认 `sda1_hashes.db`，因与 Azure `hashes.db` 存的值语义不同）。
 - `DELETE` 为逻辑删除（删 `paths.db` 映射，随后 `GET`/`HEAD` 返回 `404 NoSuchKey`）；`p.sda1.dev` 上游不支持物理删除。
-- 默认无需 token（`SDA1_S3_AUTH_TOKEN` 留空即关闭鉴权，不与 Azure 的 `S3_AUTH_TOKEN` 耦合）；如需开启 Bearer 鉴权，设置 `SDA1_S3_AUTH_TOKEN`。
 
 ```bash
-# 默认无 token 直传（无需 bucket 段）
+# B2：默认无 token 直传（无需 bucket 段）
 curl -X PUT http://127.26.7.11:8080/avatars/cat.png \
   -H "Content-Type: image/png" \
   --data-binary @cat.png
+
+# B1：chatto 侧配置（aws-sdk-go-v2）
+#   endpoint = http://127.26.7.11:8080   bucket = chatto   region = us-east-1
+#   access_key / secret_key = SDA1_S3_ACCESS_KEY / SDA1_S3_SECRET_KEY
+#   UsePathStyle = true
 ```
 
 ---
@@ -140,6 +163,13 @@ echo "hello" | curl -X PUT --data-binary @- http://host:8080/bucket/b.txt
 | :--- | :--- | :--- |
 | `LISTEN_ADDR` | 主服务监听地址 | `:8080` |
 | `S3_AUTH_TOKEN` | 单 Bucket 服务器 Bearer Token | 空（无认证） |
+| `SDA1_S3_ADDR` | 方式 B 监听地址 | 空（不启动） |
+| `SDA1_S3_BUCKET` | 方式 B 桶名 / 内部前缀 | `sda1` |
+| `SDA1_S3_ACCESS_KEY` / `SDA1_S3_SECRET_KEY` | 设置后方式 B 启用 chatto 兼容 S3 网关（SigV4） | 空（旧扁平模式） |
+| `SDA1_S3_AUTH_TOKEN` | 方式 B2 扁平模式 Bearer Token | 空（无认证） |
+| `SDA1_S3_HASHES_DB` | 方式 B 去重索引 | `sda1_hashes.db` |
+| `SDA1_S3_META_DB` | 方式 B1 对象元数据（ListObjectsV2 / ETag / Last-Modified） | `sda1_meta.db` |
+| `SDA1_S3_FFMPEG` | 方式 B1 转 WebP 用的 ffmpeg | `ffmpeg` |
 | `tenent_id` | Azure 租户 ID | 必填 |
 | `client_id` | Azure 应用 ID | 必填 |
 | `client_secret` | Azure 应用密钥 | 必填 |

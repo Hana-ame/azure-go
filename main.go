@@ -36,7 +36,7 @@ var r2PublicURL string
 var psda1ProxyDriver *psda1proxy.Driver
 var psda1ProxyHandler *psda1proxy.ProxyHandler
 
-const Version = "v26.12.18"
+const Version = "v26.12.21"
 
 func main_with_redirect() {
 
@@ -247,8 +247,13 @@ func main() {
 
 	azureDriver = NewAzureDriver(agent, hashStore, pathStore)
 
-	// Dedicated p.sda1.dev image-only path->file server (configured via SDA1_S3_ADDR; disabled when empty).
-	// Callers use flat /*key paths with no bucket segment; SDA1_S3_BUCKET is only an internal prefix in shared paths.db.
+	// Dedicated p.sda1.dev image-only bucket server (configured via SDA1_S3_ADDR; disabled when empty).
+	// Two modes, selected by whether SDA1_S3_ACCESS_KEY + SDA1_S3_SECRET_KEY are set:
+	//   - chatto-compatible S3 gateway: SigV4, bucket-scoped paths (/{bucket}/{key}), bucket-level
+	//     HEAD/PUT, ListObjectsV2, XML errors, ETag/Last-Modified/x-amz-meta; image-only uploads
+	//     are stored as WebP (AVIF and everything else is transcoded via ffmpeg, input ≤20MiB,
+	//     stored object ≤5MiB).
+	//   - legacy mode (no access key): flat /*key paths with optional Bearer SDA1_S3_AUTH_TOKEN.
 	sda1HashesDB := os.Getenv("SDA1_S3_HASHES_DB")
 	if sda1HashesDB == "" {
 		sda1HashesDB = "sda1_hashes.db"
@@ -267,7 +272,31 @@ func main() {
 		if sda1Bucket == "" {
 			sda1Bucket = "sda1"
 		}
-		if sda1Addr != "" {
+		sda1AccessKey := os.Getenv("SDA1_S3_ACCESS_KEY")
+		sda1SecretKey := os.Getenv("SDA1_S3_SECRET_KEY")
+		if sda1Addr != "" && sda1AccessKey != "" && sda1SecretKey != "" {
+			sda1MetaDB := os.Getenv("SDA1_S3_META_DB")
+			if sda1MetaDB == "" {
+				sda1MetaDB = "sda1_meta.db"
+			}
+			metaStore, metaErr := NewObjectMetaStore(sda1MetaDB)
+			if metaErr != nil {
+				log.Printf("[ChattoS3] meta store init failed: %v", metaErr)
+			} else {
+				conv := newWebPConverter(os.Getenv("SDA1_S3_FFMPEG"))
+				if !conv.Available() {
+					log.Printf("[ChattoS3] WARN: ffmpeg not found; only WebP uploads will succeed")
+				}
+				backend := NewChattoS3Backend(sda1Bucket, pSda1DevDriver, pathStore, sda1HashStore, metaStore, conv)
+				go func() {
+					log.Printf("[ChattoS3] listening on %s (bucket=%s, paths=paths.db, hashes=%s, meta=%s, ffmpeg=%s)",
+						sda1Addr, sda1Bucket, sda1HashesDB, sda1MetaDB, conv.ffmpegPath)
+					if err := ListenChattoS3(sda1Addr, backend, sda1AccessKey, sda1SecretKey); err != nil {
+						log.Printf("[ChattoS3] failed: %v", err)
+					}
+				}()
+			}
+		} else if sda1Addr != "" {
 			go func() {
 				log.Printf("[Sda1BucketServer] listening on %s (prefix=%s, paths=paths.db, hashes=%s)", sda1Addr, sda1Bucket, sda1HashesDB)
 				if err := ListenBucket(sda1Addr, sda1Bucket, sda1S3Driver, os.Getenv("SDA1_S3_AUTH_TOKEN")); err != nil {
